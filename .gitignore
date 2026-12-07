@@ -224,11 +224,6 @@ __marimo__/
 # Claude Code harness state (worktrees, sessions, settings, etc.)
 .claude/
 
-# Node / Cloudflare Worker
-node_modules/
-.wrangler/
-.dev.vars
-
 # Locally generated scan reports (do not commit accidental --output dumps)
 /report.html
 /*.report.html

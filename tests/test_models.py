@@ -32,7 +32,12 @@ def _f(severity: Severity, axis: Axis = Axis.CONFIDENTIALITY, fid: str = "TLS-00
 def test_empty_result_risk_is_zero():
     r = ScanResult(target="x", scan_type="tls")
     by_axis = r.risk_by_axis
-    assert by_axis == {"confidentiality": 0, "authentication": 0, "hygiene": 0}
+    assert by_axis == {
+        "confidentiality": 0,
+        "authentication": 0,
+        "hygiene": 0,
+        "undetermined": 0,
+    }
     assert r.risk_score == 0
 
 
@@ -143,6 +148,7 @@ def test_axis_string_values_are_stable():
     assert Axis.CONFIDENTIALITY.value == "confidentiality"
     assert Axis.AUTHENTICATION.value == "authentication"
     assert Axis.HYGIENE.value == "hygiene"
+    assert Axis.UNDETERMINED.value == "undetermined"
 
 
 def test_axis_status_string_values_are_stable():

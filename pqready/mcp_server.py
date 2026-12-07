@@ -112,35 +112,51 @@ def _is_blocked_address(addr: ipaddress._BaseAddress) -> bool:
     return False
 
 
-def _validate_remote_target(hostname: str, port: int) -> str | None:
-    """Return an error string if the target is unsafe for remote mode."""
+def _validate_remote_target(
+    hostname: str, port: int
+) -> tuple[str | None, str | None]:
+    """Vet a remote-mode target.
+
+    Returns ``(error, vetted_ip)``:
+
+    - ``error`` is an error string if the target is unsafe, else ``None``.
+    - ``vetted_ip`` is the first resolved address when every address passed
+      the filter, else ``None``. The caller passes it on to ``scan_tls`` so
+      the scanner connects to the exact address we approved rather than
+      resolving again and possibly reaching a different host.
+    """
     if port not in _allowed_ports():
         allowed = ", ".join(str(p) for p in sorted(_allowed_ports()))
-        return f"port {port} not allowed in remote mode (allowed: {allowed})"
+        return (
+            f"port {port} not allowed in remote mode (allowed: {allowed})",
+            None,
+        )
 
     if not hostname or len(hostname) > 253:
-        return "hostname missing or too long"
+        return "hostname missing or too long", None
 
     try:
         infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        return f"name resolution failed: {exc}"
+        return f"name resolution failed: {exc}", None
 
     if not infos:
-        return "name resolution returned no addresses"
+        return "name resolution returned no addresses", None
 
+    vetted: list[ipaddress._BaseAddress] = []
     for info in infos:
-        family = info[0]
         sockaddr = info[4]
         try:
             addr = ipaddress.ip_address(sockaddr[0])
         except (ValueError, IndexError):
-            return f"unparseable address from resolver: {sockaddr!r}"
-        _ = family  # family is informational
+            return f"unparseable address from resolver: {sockaddr!r}", None
         if _is_blocked_address(addr):
-            return f"target resolves to blocked address {addr}"
+            return f"target resolves to blocked address {addr}", None
+        vetted.append(addr)
 
-    return None
+    # Return the first vetted address; sslyze will connect to exactly this IP
+    # while still sending ``hostname`` as SNI and using it for cert checks.
+    return None, str(vetted[0])
 
 
 # ---------- serialization helpers ----------
@@ -175,7 +191,7 @@ def _normalize(value):
 def scan_tls_endpoint(hostname: str, port: int = 443) -> dict:
     """Scan a TLS endpoint for PQC readiness. Returns a serialized ScanResult."""
     if _is_remote_mode():
-        err = _validate_remote_target(hostname, port)
+        err, vetted_ip = _validate_remote_target(hostname, port)
         if err is not None:
             return {
                 "error": err,
@@ -183,6 +199,9 @@ def scan_tls_endpoint(hostname: str, port: int = 443) -> dict:
                 "scan_type": "tls",
                 "findings": [],
             }
+        # Pin sslyze to the IP we vetted so a second DNS lookup can't land on
+        # a different (possibly private) address.
+        return _serialize(scan_tls(hostname, port, ip_address=vetted_ip))
     return _serialize(scan_tls(hostname, port))
 
 

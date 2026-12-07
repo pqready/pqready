@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pqready.core.models import Severity
+from pqready.core.models import Axis, Severity
 from pqready.core.source import scan_source
 
 
@@ -21,7 +21,11 @@ def _write(tmp_path: Path, name: str, body: str) -> Path:
 def test_pycrypto_import_flagged(tmp_path):
     f = _write(tmp_path, "bad_pycrypto.py", "from Crypto.Cipher import AES\n")
     [result] = scan_source(str(f))
-    assert "SRC-001" in _ids(result)
+    by_id = {f.id: f for f in result.findings}
+    assert "SRC-001" in by_id
+    # A bare Crypto import doesn't say whether the code is signing or
+    # exchanging keys with it — role is undetermined.
+    assert by_id["SRC-001"].axis is Axis.UNDETERMINED
 
 
 def test_cryptography_rsa_import_flagged(tmp_path):
@@ -31,7 +35,32 @@ def test_cryptography_rsa_import_flagged(tmp_path):
         "from cryptography.hazmat.primitives.asymmetric import rsa\n",
     )
     [result] = scan_source(str(f))
-    assert "SRC-002" in _ids(result)
+    by_id = {f.id: f for f in result.findings}
+    assert "SRC-002" in by_id
+    # RSA can be auth or confidentiality; a bare import is ambiguous.
+    assert by_id["SRC-002"].axis is Axis.UNDETERMINED
+
+
+def test_source_imports_do_not_claim_authentication(tmp_path):
+    """SRC-001 / SRC-002 / SRC-004 (import) / SRC-007 are axis-opaque.
+
+    Previously these were all tagged ``authentication``, which misread an RSA
+    or EC import as a signatures fact. They should be ``undetermined`` —
+    the call site does not reveal the role.
+    """
+    body = (
+        "from Crypto.Cipher import AES\n"
+        "from cryptography.hazmat.primitives.asymmetric import rsa\n"
+        "from cryptography.hazmat.primitives.asymmetric import ec\n"
+        "open('/etc/ssl/certs/x.pem', 'rb')\n"
+    )
+    f = _write(tmp_path, "mixed.py", body)
+    [result] = scan_source(str(f))
+    for finding in result.findings:
+        if finding.id in {"SRC-001", "SRC-002", "SRC-004", "SRC-007"}:
+            assert finding.axis is Axis.UNDETERMINED, (
+                f"{finding.id} must be UNDETERMINED, got {finding.axis}"
+            )
 
 
 def test_rsa_generate_small_key_critical(tmp_path):

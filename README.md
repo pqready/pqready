@@ -65,7 +65,17 @@ very different risk:
 
 A result is PQC-ready only when **both** axes are PQ or hybrid. Classical
 hygiene (legacy TLS, weak ciphers, short hashes, short expiries) is tracked
-as a third axis but does not block readiness.
+as a third axis but does not block readiness. Findings whose role cannot be
+read from the call site land on a fourth axis, `undetermined`, which does
+not fold into either readiness axis.
+
+`kex_status` reports the **best** key-exchange primitive the endpoint
+offers, not the floor. An endpoint can read `kex_status = hybrid` while also
+still accepting RSA key transport (TLS-002); the CLI and HTML report flag
+that case explicitly as "hybrid offered; classical key exchange still
+accepted". A source scan does not observe KEX or signatures on the wire,
+so both axes read "not assessed" and `pqc_ready` is reported the same way
+rather than as a verdict.
 
 ## What it detects
 
@@ -92,13 +102,19 @@ as a third axis but does not block readiness.
 
 | ID       | Detects                                                  | Severity | Axis          |
 | -------- | -------------------------------------------------------- | -------- | ------------- |
-| SRC-001  | `import Crypto` / `from Crypto…` (PyCrypto / PyCryptodome)| HIGH    | authentication|
-| SRC-002  | `from cryptography.hazmat.primitives.asymmetric import rsa` | HIGH | authentication|
+| SRC-001  | `import Crypto` / `from Crypto…` (PyCrypto / PyCryptodome)| HIGH    | undetermined  |
+| SRC-002  | `from cryptography.hazmat.primitives.asymmetric import rsa` | HIGH | undetermined  |
 | SRC-003  | `RSA.generate(<2048)`                                    | CRITICAL | hygiene       |
-| SRC-004  | `ec.generate_private_key` / `EllipticCurvePrivateKey`    | HIGH     | authentication|
+| SRC-004  | `ec.generate_private_key` / `EllipticCurvePrivateKey`    | HIGH     | undetermined  |
 | SRC-005  | `hashlib.md5(` / `hashlib.sha1(`                         | MEDIUM   | hygiene       |
 | SRC-006  | Hardcoded `RSA` / `AES-128-CBC` in config files          | LOW      | hygiene       |
-| SRC-007  | `.pem` / `.crt` / `.key` referenced via `open(…)`        | LOW      | authentication|
+| SRC-007  | `.pem` / `.crt` / `.key` referenced via `open(…)`        | LOW      | undetermined  |
+
+Source findings for bare imports and generic key references land on the
+`undetermined` axis because a call like `from ... import rsa` does not reveal
+whether RSA is used for signatures (`authentication`) or key transport
+(`confidentiality`). Scanners that can see the role (a JWT signing call, an
+ECDH exchange) would set `authentication` or `confidentiality` directly.
 
 Skips binary files and files > 1 MB. Prunes `.git`, `.venv`, `node_modules`,
 `__pycache__`, `dist`, `build` and friends.
@@ -165,7 +181,7 @@ class Finding:
     evidence: str
     remediation: str
     nist_ref: str         # e.g. "FIPS 203 (ML-KEM)"
-    axis: Axis            # confidentiality | authentication | hygiene
+    axis: Axis            # confidentiality | authentication | hygiene | undetermined
     pqc_ready: bool
 
 @dataclass
@@ -220,11 +236,10 @@ In remote mode:
 
 This is defense in depth; it does not replace a properly-scoped backend ACL.
 
-## Cloudflare Worker (experimental, not deployed)
+## Hosted lookup service
 
-A thin proxy Worker lives in [`cf_worker/`](cf_worker/). It is shipped as
-reference code — it is **not** currently deployed to `mcp.pqready.app`. See
-[`cf_worker/README.md`](cf_worker/README.md) for self-hosting instructions.
+A hosted lookup service is planned at **pqready.app**; its source will live in
+a separate repository.
 
 ## Interpreting findings
 
@@ -240,12 +255,11 @@ detected is not the same as nothing there.
 
 ## Documentation
 
-| Where                                       | What                                             |
-| ------------------------------------------- | ------------------------------------------------ |
-| [`skill/SKILL.md`](skill/SKILL.md)          | Full MCP tool schemas + agent decision tree      |
-| [`cf_worker/README.md`](cf_worker/README.md)| Cloudflare Worker (experimental, not deployed)   |
-| [GitHub repo](https://github.com/pqready/pqready) | Issues, releases, source                   |
-| [PyPI project](https://pypi.org/project/pqready/)  | Latest release, install command            |
+| Where                                              | What                                          |
+| -------------------------------------------------- | --------------------------------------------- |
+| [`skill/SKILL.md`](skill/SKILL.md)                 | Full MCP tool schemas + agent decision tree   |
+| [GitHub repo](https://github.com/pqready/pqready)  | Issues, releases, source                      |
+| [PyPI project](https://pypi.org/project/pqready/)  | Latest release, install command               |
 
 ## Development
 

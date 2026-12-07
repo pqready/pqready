@@ -16,6 +16,9 @@ _AXIS_LABELS = {
     AxisStatus.NOT_APPLICABLE: ("N/A", "#64748b"),
 }
 
+# See cli._CLASSICAL_KEX_FALLBACK_IDS.
+_CLASSICAL_KEX_FALLBACK_IDS = frozenset({"TLS-002"})
+
 _SEVERITY_COLORS = {
     Severity.CRITICAL: "#dc2626",
     Severity.HIGH: "#ea580c",
@@ -73,20 +76,6 @@ _TEMPLATE = """<!DOCTYPE html>
   }
   .score-card .label { font-size: 12px; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; }
   .score-card .value { font-size: 32px; font-weight: 700; margin-top: 4px; }
-  .gauge {
-    position: relative;
-    height: 10px;
-    background: #e2e8f0;
-    border-radius: 999px;
-    overflow: hidden;
-    margin-top: 12px;
-  }
-  .gauge .fill {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: {{ overall_score }}%;
-    background: linear-gradient(90deg, #16a34a 0%, #ca8a04 50%, #dc2626 100%);
-  }
   .badge {
     display: inline-block;
     padding: 4px 10px;
@@ -99,6 +88,7 @@ _TEMPLATE = """<!DOCTYPE html>
   }
   .badge-pqc-yes { background: #16a34a; }
   .badge-pqc-no { background: #dc2626; }
+  .badge-pqc-na { background: #64748b; }
   table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #f1f5f9; font-size: 13px; vertical-align: top; }
   th { background: #f1f5f9; font-weight: 600; color: #475569; }
@@ -156,8 +146,13 @@ _TEMPLATE = """<!DOCTYPE html>
         <span class="badge" style="background: {{ kex.color }}">{{ kex.label }}</span>
       </div>
       <div class="subtitle" style="color:#64748b;margin-top:8px;">
-        Harvest-now-decrypt-later axis · risk {{ risk_by_axis.confidentiality }}/100
+        {{ kex.caption }} · risk {{ risk_by_axis.confidentiality }}/100
       </div>
+      {% if kex.fallback_note %}
+        <div class="subtitle" style="color:#b45309;margin-top:6px;font-weight:600;">
+          {{ kex.fallback_note }}
+        </div>
+      {% endif %}
     </div>
     <div class="score-card">
       <div class="label">Authentication (signatures)</div>
@@ -165,14 +160,16 @@ _TEMPLATE = """<!DOCTYPE html>
         <span class="badge" style="background: {{ auth.color }}">{{ auth.label }}</span>
       </div>
       <div class="subtitle" style="color:#64748b;margin-top:8px;">
-        Breaks only once a CRQC exists · risk {{ risk_by_axis.authentication }}/100
+        {{ auth.caption }} · risk {{ risk_by_axis.authentication }}/100
       </div>
     </div>
     <div class="score-card">
       <div class="label">Classical hygiene</div>
       <div class="value">
-        {% if overall_pqc_ready %}
+        {% if overall_pqc_verdict == "yes" %}
           <span class="badge badge-pqc-yes">PQC-ready</span>
+        {% elif overall_pqc_verdict == "na" %}
+          <span class="badge badge-pqc-na">Not assessed</span>
         {% else %}
           <span class="badge badge-pqc-no">Not ready</span>
         {% endif %}
@@ -294,7 +291,16 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
                     }
                 )
 
-    overall_pqc_ready = all(r.pqc_ready for r in results) if results else True
+    only_source = bool(results) and all(r.scan_type == "source" for r in results)
+    if not results:
+        overall_pqc_verdict = "yes"
+    elif only_source:
+        # Source scans do not observe KEX/auth on the wire.
+        overall_pqc_verdict = "na"
+    else:
+        # Mixed: ignore source scans when deciding the headline verdict.
+        wire_results = [r for r in results if r.scan_type != "source"]
+        overall_pqc_verdict = "yes" if all(r.pqc_ready for r in wire_results) else "no"
 
     # Aggregate per-axis risk — max across files, never summed.
     risk_by_axis = {
@@ -305,8 +311,10 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
             (r.risk_by_axis["authentication"] for r in results), default=0
         ),
         "hygiene": max((r.risk_by_axis["hygiene"] for r in results), default=0),
+        "undetermined": max(
+            (r.risk_by_axis.get("undetermined", 0) for r in results), default=0
+        ),
     }
-    overall_score = max(risk_by_axis.values())
 
     # Collapse per-target axis status into one headline status per axis.
     def _worst(statuses):
@@ -321,10 +329,38 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
         }
         return min(statuses, key=lambda s: order[s]) if statuses else AxisStatus.UNKNOWN
 
-    kex_status = _worst([r.kex_status for r in results]) if results else AxisStatus.UNKNOWN
-    auth_status = _worst([r.auth_status for r in results]) if results else AxisStatus.UNKNOWN
-    kex_label, kex_color = _AXIS_LABELS[kex_status]
-    auth_label, auth_color = _AXIS_LABELS[auth_status]
+    if only_source:
+        kex_label = auth_label = "Not assessed"
+        kex_color = auth_color = "#64748b"
+        kex_caption = auth_caption = "Source scan — axis not observable"
+    else:
+        wire_results = [r for r in results if r.scan_type != "source"]
+        kex_status = (
+            _worst([r.kex_status for r in wire_results])
+            if wire_results
+            else AxisStatus.UNKNOWN
+        )
+        auth_status = (
+            _worst([r.auth_status for r in wire_results])
+            if wire_results
+            else AxisStatus.UNKNOWN
+        )
+        kex_label, kex_color = _AXIS_LABELS[kex_status]
+        auth_label, auth_color = _AXIS_LABELS[auth_status]
+        kex_caption = "Harvest-now-decrypt-later axis"
+        auth_caption = "Breaks only once a CRQC exists"
+
+    # kex_status reports the *best* key-exchange primitive offered. When the
+    # endpoint also accepts a classical KEX fallback (TLS-002), the badge
+    # alone understates the exposure — surface a plain-language note.
+    has_classical_fallback = any(
+        f.id in _CLASSICAL_KEX_FALLBACK_IDS for r in results for f in r.findings
+    )
+    kex_fallback_note = None
+    if not only_source and has_classical_fallback:
+        kex_fallback_note = (
+            "Hybrid offered; classical key exchange still accepted (see TLS-002)."
+        )
 
     if results:
         names = [r.target for r in results]
@@ -335,11 +371,15 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
     html = template.render(
         target_summary=target_summary,
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        overall_score=overall_score,
-        overall_pqc_ready=overall_pqc_ready,
+        overall_pqc_verdict=overall_pqc_verdict,
         risk_by_axis=risk_by_axis,
-        kex={"label": kex_label, "color": kex_color},
-        auth={"label": auth_label, "color": auth_color},
+        kex={
+            "label": kex_label,
+            "color": kex_color,
+            "caption": kex_caption,
+            "fallback_note": kex_fallback_note,
+        },
+        auth={"label": auth_label, "color": auth_color, "caption": auth_caption},
         counts=counts,
         colors={k.value: v for k, v in _SEVERITY_COLORS.items()},
         severity_order=_SEVERITY_ORDER,

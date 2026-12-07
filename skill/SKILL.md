@@ -71,6 +71,14 @@ as a third axis but does not block PQC readiness.
 A result is `pqc_ready` only when both the KEX axis and the auth axis are
 `pq` or `hybrid` (treating `not_applicable` as neutral).
 
+`kex_status` is the **best** key-exchange primitive offered by the endpoint,
+not the floor. When TLS-002 (RSA key transport still accepted) coexists
+with `kex_status = hybrid`, the CLI and HTML report surface a
+"hybrid offered; classical key exchange still accepted" note. Source scans
+leave both axes as "not assessed" because they cannot observe wire
+behaviour, and the `pqc_ready` field is reported the same way for those
+scans rather than as a YES/NO verdict.
+
 ## CLI usage
 
 ```bash
@@ -224,6 +232,7 @@ class Axis(str, Enum):
     CONFIDENTIALITY = "confidentiality"   # KEX / KEM; HNDL
     AUTHENTICATION  = "authentication"    # signatures; only CRQC-era
     HYGIENE         = "hygiene"           # classical best practice
+    UNDETERMINED    = "undetermined"      # role ambiguous (source imports)
 
 class AxisStatus(str, Enum):
     PQ             = "pq"

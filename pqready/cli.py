@@ -21,6 +21,11 @@ _AXIS_LABEL = {
     AxisStatus.NOT_APPLICABLE: ("blue", "n/a"),
 }
 
+# Finding IDs that mean "a hybrid/PQ group is offered but the endpoint still
+# accepts a classical key-exchange handshake". Surfaced next to kex_status so
+# the status doesn't read as "fully covered" when it is only "best offered".
+_CLASSICAL_KEX_FALLBACK_IDS = frozenset({"TLS-002"})
+
 _SEV_STYLES = {
     Severity.CRITICAL: {"fg": "red", "bold": True, "symbol": "✗"},
     Severity.HIGH: {"fg": "yellow", "bold": True, "symbol": "✗"},
@@ -126,8 +131,26 @@ def _print_summary(result: ScanResult, header: str) -> None:
             click.echo(f"{label} {f.title}")
 
     by_axis = result.risk_by_axis
+    is_source = result.scan_type == "source"
     kex_color, kex_label = _AXIS_LABEL[result.kex_status]
     auth_color, auth_label = _AXIS_LABEL[result.auth_status]
+    has_classical_fallback = any(
+        f.id in _CLASSICAL_KEX_FALLBACK_IDS for f in result.findings
+    )
+    if is_source:
+        # A source scan cannot observe KEX or auth on the wire; the axes are
+        # meaningful only for TLS / cert scans.
+        kex_color, kex_label = "blue", "not assessed"
+        auth_color, auth_label = "blue", "not assessed"
+    elif (
+        result.kex_status in (AxisStatus.HYBRID, AxisStatus.PQ)
+        and has_classical_fallback
+    ):
+        kex_color = "yellow"
+        kex_label = f"{kex_label} offered; classical key exchange still accepted"
+
+    undet = by_axis.get("undetermined", 0)
+    undet_part = f" undet:{undet}" if undet else ""
     click.echo(
         "KEX: "
         + click.style(kex_label, fg=kex_color, bold=True)
@@ -137,13 +160,20 @@ def _print_summary(result: ScanResult, header: str) -> None:
         + f"conf:{by_axis['confidentiality']} "
         + f"auth:{by_axis['authentication']} "
         + f"hygiene:{by_axis['hygiene']}"
+        + undet_part
     )
-    pqc = "YES" if result.pqc_ready else "NO"
-    pqc_color = "green" if result.pqc_ready else "red"
-    click.echo(
-        f"Risk score: {result.risk_score}/100  ·  PQC-ready: "
-        + click.style(pqc, fg=pqc_color, bold=True)
-    )
+    if is_source:
+        click.echo(
+            f"Risk score: {result.risk_score}/100  ·  PQC-ready: "
+            + click.style("not assessed", fg="blue", bold=True)
+        )
+    else:
+        pqc = "YES" if result.pqc_ready else "NO"
+        pqc_color = "green" if result.pqc_ready else "red"
+        click.echo(
+            f"Risk score: {result.risk_score}/100  ·  PQC-ready: "
+            + click.style(pqc, fg=pqc_color, bold=True)
+        )
     click.echo(bar)
     click.echo("")
 
@@ -156,15 +186,30 @@ def _print_aggregate(results: list[ScanResult]) -> None:
     conf = max((r.risk_by_axis["confidentiality"] for r in results), default=0)
     auth = max((r.risk_by_axis["authentication"] for r in results), default=0)
     hyg = max((r.risk_by_axis["hygiene"] for r in results), default=0)
-    pqc_ready = all(r.pqc_ready for r in results)
-    pqc_color = "green" if pqc_ready else "red"
+    undet = max((r.risk_by_axis.get("undetermined", 0) for r in results), default=0)
+    only_source = all(r.scan_type == "source" for r in results)
     click.echo(click.style("Aggregate", bold=True))
     click.echo("─" * 40)
     click.echo(f"Files scanned   : {len(results)}")
     click.echo(f"Total findings  : {total_findings}")
     click.echo(f"Risk (conf/auth): {conf}/{auth}")
     click.echo(f"Risk (hygiene)  : {hyg}")
-    click.echo("PQC-ready       : " + click.style("YES" if pqc_ready else "NO", fg=pqc_color, bold=True))
+    if undet:
+        click.echo(f"Risk (undet.)   : {undet}")
+    if only_source:
+        # Source scans do not assess KEX/auth on the wire — don't fabricate a
+        # YES/NO verdict from imports and call sites.
+        click.echo(
+            "PQC-ready       : "
+            + click.style("not assessed (source scan)", fg="blue", bold=True)
+        )
+    else:
+        pqc_ready = all(r.pqc_ready for r in results if r.scan_type != "source")
+        pqc_color = "green" if pqc_ready else "red"
+        click.echo(
+            "PQC-ready       : "
+            + click.style("YES" if pqc_ready else "NO", fg=pqc_color, bold=True)
+        )
     click.echo("─" * 40)
     click.echo("")
 

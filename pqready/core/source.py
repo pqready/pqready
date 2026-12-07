@@ -161,7 +161,9 @@ class _CryptoVisitor(ast.NodeVisitor):
             names = ", ".join(a.name for a in node.names)
             self.findings.append(self._pycrypto(node, f"from {module} import {names}"))
 
-        # SRC-002: cryptography RSA primitives
+        # SRC-002: cryptography RSA primitives. RSA can be used for either
+        # key transport (confidentiality) or signatures (authentication), and
+        # a bare import does not say which — tag as undetermined.
         if module == "cryptography.hazmat.primitives.asymmetric" and any(
             a.name == "rsa" for a in node.names
         ):
@@ -181,12 +183,13 @@ class _CryptoVisitor(ast.NodeVisitor):
                     remediation=(
                         "Audit RSA call sites; plan migration to FIPS 203 / 204."
                     ),
-                    nist_ref="FIPS 204 (ML-DSA)",
-                    axis=Axis.AUTHENTICATION,
+                    nist_ref="FIPS 203 / FIPS 204",
+                    axis=Axis.UNDETERMINED,
                 )
             )
 
-        # SRC-004: ec import line (catches `from ... import ec`)
+        # SRC-004: ec import line (catches `from ... import ec`). EC can be
+        # used for ECDSA (authentication) or ECDH (key exchange); undetermined.
         if module == "cryptography.hazmat.primitives.asymmetric" and any(
             a.name == "ec" for a in node.names
         ):
@@ -204,7 +207,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                     evidence=f"from {module} import ec",
                     remediation="Identify EC call sites and plan PQC migration.",
                     nist_ref="FIPS 203 / FIPS 204",
-                    axis=Axis.AUTHENTICATION,
+                    axis=Axis.UNDETERMINED,
                 )
             )
         self.generic_visit(node)
@@ -239,6 +242,8 @@ class _CryptoVisitor(ast.NodeVisitor):
                 )
 
         # SRC-004: ec.generate_private_key(...) or EllipticCurvePrivateKey(...)
+        # — the returned key can be fed into either ECDSA (sign/verify) or
+        # ECDH (exchange); without inspecting how it is used we cannot tell.
         if (
             name.endswith("ec.generate_private_key")
             or name.endswith("EllipticCurvePrivateKey")
@@ -257,7 +262,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                     evidence=f"{name}(...)",
                     remediation="Plan migration to ML-DSA / ML-KEM.",
                     nist_ref="FIPS 203 / FIPS 204",
-                    axis=Axis.AUTHENTICATION,
+                    axis=Axis.UNDETERMINED,
                 )
             )
 
@@ -301,7 +306,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                 "Migrate to `cryptography` and plan a path to FIPS 203 / 204."
             ),
             nist_ref="FIPS 203 / FIPS 204",
-            axis=Axis.AUTHENTICATION,
+            axis=Axis.UNDETERMINED,
         )
 
 
@@ -342,7 +347,7 @@ def _scan_python_regex_fallback(path: Path, text: str) -> list[Finding]:
                     evidence=line.strip(),
                     remediation="Migrate to `cryptography` and plan PQC migration.",
                     nist_ref="FIPS 203 / FIPS 204",
-                    axis=Axis.AUTHENTICATION,
+                    axis=Axis.UNDETERMINED,
                 )
             )
     return findings
@@ -392,13 +397,13 @@ def _scan_open_pem(path: Path, text: str) -> list[Finding]:
                     description=(
                         "Source code opens a .pem/.crt/.key/.cer file. Inventory "
                         "this key material — it will need rotation when migrating "
-                        "to ML-DSA-signed certificates."
+                        "to PQ-signed certificates or PQ KEX keys."
                     ),
                     location=f"{path}:{i}",
                     evidence=line.strip()[:160],
                     remediation="Add this file to your key-material inventory.",
-                    nist_ref="FIPS 204 (ML-DSA)",
-                    axis=Axis.AUTHENTICATION,
+                    nist_ref="FIPS 203 / FIPS 204",
+                    axis=Axis.UNDETERMINED,
                 )
             )
     return findings

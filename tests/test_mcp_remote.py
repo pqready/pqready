@@ -71,31 +71,38 @@ def _stub_resolver(addrs):
 
 def test_rejects_disallowed_port(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _stub_resolver(["1.1.1.1"]))
-    err = mcp_server._validate_remote_target("example.com", 22)
+    err, vetted = mcp_server._validate_remote_target("example.com", 22)
     assert err is not None and "port 22 not allowed" in err
+    assert vetted is None
 
 
 def test_allows_443(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _stub_resolver(["1.1.1.1"]))
-    assert mcp_server._validate_remote_target("example.com", 443) is None
+    err, vetted = mcp_server._validate_remote_target("example.com", 443)
+    assert err is None
+    # The vetted IP must be one of the ones we accepted.
+    assert vetted == "1.1.1.1"
 
 
 def test_allows_8443(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _stub_resolver(["1.1.1.1"]))
-    assert mcp_server._validate_remote_target("example.com", 8443) is None
+    err, vetted = mcp_server._validate_remote_target("example.com", 8443)
+    assert err is None
+    assert vetted == "1.1.1.1"
 
 
 def test_rejects_private_resolution(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _stub_resolver(["10.0.0.5"]))
-    err = mcp_server._validate_remote_target("evil.example", 443)
+    err, vetted = mcp_server._validate_remote_target("evil.example", 443)
     assert err is not None and "blocked address" in err
+    assert vetted is None
 
 
 def test_rejects_metadata_endpoint(monkeypatch):
     monkeypatch.setattr(
         socket, "getaddrinfo", _stub_resolver(["169.254.169.254"])
     )
-    err = mcp_server._validate_remote_target("meta.example", 443)
+    err, _ = mcp_server._validate_remote_target("meta.example", 443)
     assert err is not None and "blocked address" in err
 
 
@@ -104,7 +111,9 @@ def test_rejects_any_private_in_mixed_result(monkeypatch):
     monkeypatch.setattr(
         socket, "getaddrinfo", _stub_resolver(["1.1.1.1", "10.0.0.5"])
     )
-    assert mcp_server._validate_remote_target("mixed.example", 443) is not None
+    err, vetted = mcp_server._validate_remote_target("mixed.example", 443)
+    assert err is not None
+    assert vetted is None
 
 
 def test_rejects_gaierror(monkeypatch):
@@ -112,8 +121,57 @@ def test_rejects_gaierror(monkeypatch):
         raise socket.gaierror("no such name")
 
     monkeypatch.setattr(socket, "getaddrinfo", _fail)
-    err = mcp_server._validate_remote_target("no.such.host.example", 443)
+    err, vetted = mcp_server._validate_remote_target("no.such.host.example", 443)
     assert err is not None and "name resolution failed" in err
+    assert vetted is None
+
+
+# ---------- vetted IP flows into the scanner ----------
+
+def _fake_scan_factory(captured: dict):
+    from pqready.core.models import AxisStatus, ScanResult
+
+    def _fake_scan(hostname, port=443, *, ip_address=None):
+        captured["hostname"] = hostname
+        captured["port"] = port
+        captured["ip_address"] = ip_address
+        return ScanResult(
+            target=f"{hostname}:{port}",
+            scan_type="tls",
+            findings=[],
+            scanned_at="2026-12-06T00:00:00+00:00",
+            duration_ms=0,
+            error=None,
+            kex_status=AxisStatus.UNKNOWN,
+            auth_status=AxisStatus.UNKNOWN,
+        )
+
+    return _fake_scan
+
+
+def test_remote_scan_passes_vetted_ip_to_scan_tls(monkeypatch):
+    """The remote-mode tool must hand sslyze the IP it just approved.
+
+    Otherwise the resolver would be consulted twice — once to vet, once by
+    sslyze — and the second answer could point at a different address,
+    defeating the private-range filter.
+    """
+    monkeypatch.setenv("PQREADY_MCP_REMOTE", "1")
+    monkeypatch.setattr(socket, "getaddrinfo", _stub_resolver(["1.1.1.1"]))
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(mcp_server, "scan_tls", _fake_scan_factory(captured))
+    out = mcp_server.scan_tls_endpoint("example.com", 443)
+    assert captured == {"hostname": "example.com", "port": 443, "ip_address": "1.1.1.1"}
+    assert out["error"] is None
+
+
+def test_local_scan_does_not_pass_ip_address(monkeypatch):
+    """Outside remote mode, no vetting runs and no explicit IP is pinned."""
+    monkeypatch.delenv("PQREADY_MCP_REMOTE", raising=False)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(mcp_server, "scan_tls", _fake_scan_factory(captured))
+    mcp_server.scan_tls_endpoint("example.com", 443)
+    assert captured["ip_address"] is None
 
 
 def test_allowed_ports_env_override(monkeypatch):

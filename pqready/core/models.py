@@ -40,15 +40,29 @@ class Axis(str, Enum):
     - ``authentication``: signatures / certificates. Breaks only once a CRQC
       exists; stored handshakes stay safe.
     - ``hygiene``: classical best-practice gaps independent of PQC.
+    - ``undetermined``: a quantum-vulnerable primitive was found but the call
+      site does not reveal whether it is used for KEX or for signatures. Used
+      by source scans for bare imports and generic references, where the role
+      is ambiguous (``cryptography.hazmat.primitives.asymmetric.rsa`` can be
+      either). Reporters surface these findings but should not use them to
+      colour a per-axis badge.
     """
 
     CONFIDENTIALITY = "confidentiality"
     AUTHENTICATION = "authentication"
     HYGIENE = "hygiene"
+    UNDETERMINED = "undetermined"
 
 
 class AxisStatus(str, Enum):
     """Per-axis readiness status.
+
+    ``kex_status`` reports the *best* key-exchange primitive the endpoint
+    offers, not the floor. An endpoint that advertises a standardized hybrid
+    group (``kex_status = hybrid``) can still be reachable over classical RSA
+    key transport (TLS-002). The relevant TLS-002 / TLS-003 findings carry
+    the classical-still-accepted detail; reporters should surface that
+    alongside the ``kex_status`` badge rather than let the badge speak alone.
 
     - ``pq``: pure post-quantum primitive in use.
     - ``hybrid``: standardized hybrid (classical + PQ) in use.

@@ -57,8 +57,20 @@ def _error_result(target: str, started: float, message: str) -> ScanResult:
     )
 
 
-def scan_tls(hostname: str, port: int = 443) -> ScanResult:
-    """Scan a single HTTPS endpoint for PQC-relevant TLS weaknesses."""
+def scan_tls(
+    hostname: str,
+    port: int = 443,
+    *,
+    ip_address: str | None = None,
+) -> ScanResult:
+    """Scan a single HTTPS endpoint for PQC-relevant TLS weaknesses.
+
+    When ``ip_address`` is given, sslyze connects to that address while still
+    sending ``hostname`` as the SNI and certificate check name. This lets the
+    MCP remote mode resolve-and-vet the target once, then scan the exact
+    address it approved — closing the TOCTOU window where the resolver could
+    answer twice with different addresses.
+    """
 
     started = time.monotonic()
     target = f"{hostname}:{port}"
@@ -75,7 +87,12 @@ def scan_tls(hostname: str, port: int = 443) -> ScanResult:
         return _error_result(target, started, f"sslyze not installed: {exc}")
 
     try:
-        location = ServerNetworkLocation(hostname=hostname, port=port)
+        # sslyze 6.x+ accepts an optional ip_address alongside hostname; it
+        # uses the hostname for SNI/cert verification and the IP for the
+        # connection.
+        location = ServerNetworkLocation(
+            hostname=hostname, port=port, ip_address=ip_address
+        )
     except Exception as exc:
         return _error_result(target, started, f"invalid target: {exc}")
 

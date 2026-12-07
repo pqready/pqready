@@ -8,13 +8,14 @@ project adheres to Semantic Versioning.
 
 ### Fixed
 
-- **TLS key-exchange group detection on current sslyze.** sslyze 6.0 removed
+- **TLS key-exchange group detection on current sslyze.** sslyze 7.0 removed
   `ScanCommand.ELLIPTIC_CURVES` in favor of `ScanCommand.SUPPORTED_GROUPS` and
   reshaped the result dataclass (now `supported_elliptic_curve_groups`,
   `supported_post_quantum_groups`, …). Fresh installs with `sslyze>=5.2`
   resolved to 7.x and every TLS scan raised `AttributeError` on
   `ScanCommand.ELLIPTIC_CURVES`. `_check_pqc_groups` is ported to the new
-  API, and `sslyze` is pinned to `>=6.0,<8`.
+  API, and `sslyze` is pinned to `>=7.0,<8` (6.x still exposes the pre-rename
+  shape and is not supported by this port).
 - **`pqc_ready` no longer reports YES for quantum-vulnerable targets.**
   Previously the property was "no CRITICAL/HIGH findings", so an RSA-3072
   certificate with no hybrid key exchange (only MEDIUM/INFO findings)
@@ -72,9 +73,35 @@ project adheres to Semantic Versioning.
   inventories usage*; it does not *validate* cryptographic implementations.
   Removed every incorrect liboqs reference (the package does not use it).
   Finding tables updated for the new IDs, severities and axes.
-- Cloudflare Worker: domain fixed to `pqready.app` (route and zone);
-  `VERSION` aligned with the package. Added a "not deployed, experimental"
-  note at the top of `cf_worker/README.md`.
+
+### Follow-up changes before release
+
+- **sslyze pin raised to `>=7.0,<8`.** Verified against 6.3.1 that 6.x still
+  exposes `ScanCommand.ELLIPTIC_CURVES` and the pre-rename result shape, so
+  the port does not build there. Pin reflects what was actually tested.
+- **New axis value `undetermined`.** SRC-001 / SRC-002 / SRC-004 / SRC-007
+  no longer claim to be `authentication` findings — an `rsa` or `ec` import
+  (or a generic `.pem` reference) does not say whether the code is signing
+  or exchanging keys. Reporters surface these findings without colouring a
+  per-axis badge.
+- **`kex_status` semantics documented.** The status reports the *best*
+  KEX primitive the endpoint offers, not the floor. CLI and HTML reports
+  now say "hybrid offered; classical key exchange still accepted" when
+  TLS-002 (RSA key transport) coexists with `kex_status = hybrid` or `pq`.
+- **Source scans say "not assessed".** CLI and HTML show source-scan KEX /
+  auth axes as "not assessed" and report `pqc_ready` the same way, rather
+  than as a PQC-ready NO verdict.
+- **MCP remote mode pins the vetted IP.** `_validate_remote_target` now
+  returns the first vetted address; `scan_tls_endpoint` passes it to
+  `scan_tls` as `ip_address=`, and `ServerNetworkLocation` connects to that
+  exact IP while still using the hostname for SNI and certificate checks.
+  Closes the TOCTOU window where the resolver could answer twice with
+  different addresses.
+- **Cloudflare Worker removed.** `cf_worker/` is deleted and dropped from
+  the sdist include list; the hosted lookup service will live in a separate
+  repository. README's worker section is now a single line pointing to the
+  planned pqready.app service.
+- **Dead `.gauge` CSS removed from the HTML reporter.**
 
 ## [0.2.2] — 2026-05-18
 
