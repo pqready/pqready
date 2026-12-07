@@ -6,5 +6,5 @@ compatibility_date = "2025-01-01"
 PQREADY_BACKEND_URL = "https://your-cloudrun-or-vps-url/mcp"
 
 [[routes]]
-pattern = "mcp.pqready.com/*"
-zone_name = "pqready.com"
+pattern = "mcp.pqready.app/*"
+zone_name = "pqready.app"

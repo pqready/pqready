@@ -7,13 +7,24 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import (
+    dh,
+    dsa,
+    ec,
+    ed448,
+    ed25519,
+    rsa,
+    x448,
+    x25519,
+)
 from cryptography.hazmat.primitives.serialization import (
     load_der_private_key,
+    load_der_public_key,
     load_pem_private_key,
+    load_pem_public_key,
 )
 
-from .models import Finding, FindingCategory, ScanResult, Severity
+from .models import Axis, AxisStatus, Finding, FindingCategory, ScanResult, Severity
 
 
 def _now_iso() -> str:
@@ -41,13 +52,26 @@ def scan_cert_file(path: str) -> ScanResult:
 
     cert = _try_load_certificate(data)
     if cert is not None:
-        result.findings.extend(_assess_certificate(cert, str(p)))
+        findings, auth_status = _assess_certificate(cert, str(p))
+        result.findings.extend(findings)
+        result.auth_status = auth_status
+        result.kex_status = AxisStatus.NOT_APPLICABLE
         result.duration_ms = int((time.monotonic() - started) * 1000)
         return result
 
-    pubkey = _try_load_public_key_via_private(data)
+    pubkey = _try_load_public_key(data) or _try_load_public_key_via_private(data)
     if pubkey is not None:
-        result.findings.extend(_assess_public_key(pubkey, str(p)))
+        findings, status = _assess_public_key(pubkey, str(p))
+        result.findings.extend(findings)
+        # A bare key file doesn't tell us whether it's used for auth or KEX;
+        # report it as the authentication axis for TLS-style cert material and
+        # as the confidentiality axis for X25519/X448 (which are KEX keys).
+        if isinstance(pubkey, (x25519.X25519PublicKey, x448.X448PublicKey, dh.DHPublicKey)):
+            result.kex_status = status
+            result.auth_status = AxisStatus.NOT_APPLICABLE
+        else:
+            result.auth_status = status
+            result.kex_status = AxisStatus.NOT_APPLICABLE
         result.duration_ms = int((time.monotonic() - started) * 1000)
         return result
 
@@ -65,6 +89,15 @@ def _try_load_certificate(data: bytes):
     return None
 
 
+def _try_load_public_key(data: bytes):
+    for loader in (load_pem_public_key, load_der_public_key):
+        try:
+            return loader(data)
+        except Exception:
+            continue
+    return None
+
+
 def _try_load_public_key_via_private(data: bytes):
     for loader in (load_pem_private_key, load_der_private_key):
         try:
@@ -75,74 +108,207 @@ def _try_load_public_key_via_private(data: bytes):
     return None
 
 
-def _assess_certificate(cert, location: str) -> list[Finding]:
+def _assess_certificate(cert, location: str) -> tuple[list[Finding], AxisStatus]:
     findings: list[Finding] = []
-    findings.extend(_assess_public_key(cert.public_key(), location))
+    key_findings, auth_status = _assess_public_key(cert.public_key(), location)
+    findings.extend(key_findings)
     findings.extend(_assess_validity(cert, location))
     findings.extend(_assess_signature(cert, location))
-    return findings
+    return findings, auth_status
 
 
-def _assess_public_key(public_key, location: str) -> list[Finding]:
+def _assess_public_key(public_key, location: str) -> tuple[list[Finding], AxisStatus]:
+    """Return (findings, axis_status) for a public key.
+
+    ``axis_status`` is the AxisStatus value that applies to the key's primary
+    use (authentication for signing keys, confidentiality for KEX keys).
+    """
     findings: list[Finding] = []
 
     if isinstance(public_key, rsa.RSAPublicKey):
         key_size = public_key.key_size
-        if key_size < 3072:
+        findings.append(
+            Finding(
+                id="CERT-006",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title=f"RSA key {key_size}-bit — quantum-vulnerable",
+                description=(
+                    "RSA is quantum-vulnerable. Signatures break only once a CRQC "
+                    "exists, but you should still plan rotation to ML-DSA."
+                ),
+                location=location,
+                evidence=f"RSA-{key_size}",
+                remediation="Track CA roadmap for ML-DSA (FIPS 204) issuance.",
+                nist_ref="FIPS 204 (ML-DSA)",
+                axis=Axis.AUTHENTICATION,
+            )
+        )
+        # CERT-004: classical hygiene for RSA < 2048.
+        if key_size < 2048:
             findings.append(
                 Finding(
                     id="CERT-004",
                     category=FindingCategory.CERT_FILE,
                     severity=Severity.CRITICAL,
-                    title=f"RSA key {key_size}-bit (below 3072)",
+                    title=f"RSA key below 2048 bits ({key_size}-bit)",
                     description=(
-                        "Certificate or key file uses RSA below the 3072-bit floor "
-                        "recommended for the transition era."
+                        "RSA key is below the modern classical floor of 2048 bits. "
+                        "Independent of PQC, this is a hygiene issue."
                     ),
                     location=location,
                     evidence=f"RSA-{key_size}",
-                    remediation=(
-                        "Re-issue with RSA ≥ 3072 bits; plan migration to ML-DSA."
-                    ),
-                    nist_ref="FIPS 186-5 / FIPS 204",
+                    remediation="Re-issue with RSA ≥ 2048 bits immediately.",
+                    nist_ref="NIST SP 800-131A Rev. 2",
+                    axis=Axis.HYGIENE,
                 )
             )
-        else:
-            findings.append(
-                Finding(
-                    id="CERT-006",
-                    category=FindingCategory.CERT_FILE,
-                    severity=Severity.MEDIUM,
-                    title=f"RSA key {key_size}-bit (acceptable, not PQC)",
-                    description=(
-                        "RSA at this strength is acceptable today but not "
-                        "quantum-safe. Plan rotation to a PQC signature scheme."
-                    ),
-                    location=location,
-                    evidence=f"RSA-{key_size}",
-                    remediation="Track CA roadmap for ML-DSA (FIPS 204) issuance.",
-                    nist_ref="FIPS 204 (ML-DSA)",
-                )
-            )
-    elif isinstance(public_key, ec.EllipticCurvePublicKey):
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, ec.EllipticCurvePublicKey):
         curve_name = public_key.curve.name
         findings.append(
             Finding(
                 id="CERT-005",
                 category=FindingCategory.CERT_FILE,
-                severity=Severity.HIGH,
-                title=f"ECC key on {curve_name}",
+                severity=Severity.MEDIUM,
+                title=f"ECC key on {curve_name} — quantum-vulnerable",
                 description=(
-                    "Elliptic-curve keys are quantum-vulnerable. Plan migration "
-                    "to ML-DSA for signatures and ML-KEM for KEX."
+                    "Elliptic-curve keys are quantum-vulnerable. Signature breaks "
+                    "only matter once a CRQC exists; plan migration to ML-DSA."
                 ),
                 location=location,
                 evidence=f"ECC {curve_name}",
                 remediation="Schedule migration to ML-DSA (FIPS 204).",
                 nist_ref="FIPS 204 (ML-DSA)",
+                axis=Axis.AUTHENTICATION,
             )
         )
-    return findings
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, ed25519.Ed25519PublicKey):
+        findings.append(
+            Finding(
+                id="CERT-010",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title="Ed25519 key — quantum-vulnerable",
+                description=(
+                    "Ed25519 is an elliptic-curve signature scheme and is "
+                    "quantum-vulnerable."
+                ),
+                location=location,
+                evidence="Ed25519",
+                remediation="Plan migration to ML-DSA (FIPS 204).",
+                nist_ref="FIPS 204 (ML-DSA)",
+                axis=Axis.AUTHENTICATION,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, ed448.Ed448PublicKey):
+        findings.append(
+            Finding(
+                id="CERT-011",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title="Ed448 key — quantum-vulnerable",
+                description=(
+                    "Ed448 is an elliptic-curve signature scheme and is "
+                    "quantum-vulnerable."
+                ),
+                location=location,
+                evidence="Ed448",
+                remediation="Plan migration to ML-DSA (FIPS 204).",
+                nist_ref="FIPS 204 (ML-DSA)",
+                axis=Axis.AUTHENTICATION,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, dsa.DSAPublicKey):
+        key_size = getattr(public_key, "key_size", 0)
+        findings.append(
+            Finding(
+                id="CERT-012",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title=f"DSA key ({key_size}-bit) — quantum-vulnerable",
+                description=(
+                    "DSA is quantum-vulnerable (and deprecated for TLS). Replace "
+                    "with ML-DSA (FIPS 204)."
+                ),
+                location=location,
+                evidence=f"DSA-{key_size}",
+                remediation="Replace with ML-DSA (FIPS 204).",
+                nist_ref="FIPS 204 (ML-DSA)",
+                axis=Axis.AUTHENTICATION,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, x25519.X25519PublicKey):
+        findings.append(
+            Finding(
+                id="CERT-013",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title="X25519 key-exchange key — quantum-vulnerable",
+                description=(
+                    "X25519 is a Diffie-Hellman key-exchange primitive and is "
+                    "quantum-vulnerable. Harvest-now-decrypt-later applies."
+                ),
+                location=location,
+                evidence="X25519",
+                remediation="Plan migration to ML-KEM (FIPS 203) / hybrid KEX.",
+                nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, x448.X448PublicKey):
+        findings.append(
+            Finding(
+                id="CERT-014",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title="X448 key-exchange key — quantum-vulnerable",
+                description=(
+                    "X448 is a Diffie-Hellman key-exchange primitive and is "
+                    "quantum-vulnerable. Harvest-now-decrypt-later applies."
+                ),
+                location=location,
+                evidence="X448",
+                remediation="Plan migration to ML-KEM (FIPS 203) / hybrid KEX.",
+                nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    if isinstance(public_key, dh.DHPublicKey):
+        key_size = getattr(public_key, "key_size", 0)
+        findings.append(
+            Finding(
+                id="CERT-015",
+                category=FindingCategory.CERT_FILE,
+                severity=Severity.MEDIUM,
+                title=f"Finite-field DH key ({key_size}-bit) — quantum-vulnerable",
+                description=(
+                    "Finite-field Diffie-Hellman is quantum-vulnerable. "
+                    "Harvest-now-decrypt-later applies."
+                ),
+                location=location,
+                evidence=f"DH-{key_size}",
+                remediation="Plan migration to ML-KEM (FIPS 203) / hybrid KEX.",
+                nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
+            )
+        )
+        return findings, AxisStatus.CLASSICAL
+
+    return findings, AxisStatus.UNKNOWN
 
 
 def _assess_validity(cert, location: str) -> list[Finding]:
@@ -168,6 +334,7 @@ def _assess_validity(cert, location: str) -> list[Finding]:
                 evidence=f"not_after={not_after.isoformat()}",
                 remediation="Renew; consider stronger key params during rotation.",
                 nist_ref="CA/B Forum BR §6.3.2",
+                axis=Axis.HYGIENE,
             )
         ]
     return []
@@ -195,6 +362,7 @@ def _assess_signature(cert, location: str) -> list[Finding]:
                 evidence=f"signature_hash={sig_algo}",
                 remediation="Re-issue with SHA-256 or stronger.",
                 nist_ref="NIST SP 800-131A Rev. 2",
+                axis=Axis.HYGIENE,
             )
         ]
     return []

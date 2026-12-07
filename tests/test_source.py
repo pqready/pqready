@@ -35,16 +35,30 @@ def test_cryptography_rsa_import_flagged(tmp_path):
 
 
 def test_rsa_generate_small_key_critical(tmp_path):
+    # SRC-003 is now the classical-hygiene floor (<2048), not <3072.
     f = _write(
         tmp_path,
         "rsa_gen.py",
         "from Crypto.PublicKey import RSA\n"
-        "k = RSA.generate(2048)\n",
+        "k = RSA.generate(1024)\n",
     )
     [result] = scan_source(str(f))
     findings = {f.id: f for f in result.findings}
     assert "SRC-003" in findings
     assert findings["SRC-003"].severity is Severity.CRITICAL
+
+
+def test_rsa_generate_2048_not_flagged_by_hygiene(tmp_path):
+    # 2048 is at the hygiene floor; SRC-003 must NOT fire.
+    f = _write(
+        tmp_path,
+        "rsa_gen_2048.py",
+        "from Crypto.PublicKey import RSA\n"
+        "k = RSA.generate(2048)\n",
+    )
+    [result] = scan_source(str(f))
+    assert "SRC-003" not in _ids(result)
+    assert "SRC-001" in _ids(result)
 
 
 def test_rsa_generate_large_key_not_flagged(tmp_path):

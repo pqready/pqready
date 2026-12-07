@@ -1,6 +1,6 @@
 [project]
 name = "pqready"
-version = "0.2.2"
+version = "0.2.3"
 description = "PQC readiness scanner: TLS endpoints, source code, and certificate files"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -19,7 +19,10 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-  "sslyze>=5.2",
+  # sslyze 6.0 renamed ELLIPTIC_CURVES → SUPPORTED_GROUPS and reshaped the
+  # result dataclass; the TLS scanner targets that shape. Upper bound caps the
+  # range we've tested against (7.0.x at release of 0.2.3).
+  "sslyze>=6.0,<8",
   "cryptography>=42.0",
   "click>=8.1",
   "jinja2>=3.1",
@@ -78,3 +81,7 @@ ignore = ["E501", "UP042"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "network: hits the real internet (skipped by default; run with -m network)",
+]
+addopts = "-m 'not network'"

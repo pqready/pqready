@@ -5,21 +5,38 @@ from __future__ import annotations
 import time
 from datetime import UTC, datetime
 
+from cryptography.hazmat.primitives.asymmetric import dsa as _dsa
 from cryptography.hazmat.primitives.asymmetric import ec as _ec
+from cryptography.hazmat.primitives.asymmetric import ed448 as _ed448
+from cryptography.hazmat.primitives.asymmetric import ed25519 as _ed25519
 from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
 
-from .models import Finding, FindingCategory, ScanResult, Severity
+from .models import Axis, AxisStatus, Finding, FindingCategory, ScanResult, Severity
 
 # Weak / quantum-relevant cipher fragments. Matched case-insensitively against
 # the cipher suite name.
 _WEAK_CIPHER_FRAGMENTS = ("RC4", "3DES", "DES_", "_DES_", "NULL", "EXPORT")
 
-# OpenSSL-style names for the hybrid PQC KEX groups currently being standardised.
-_PQC_KEX_NAMES = {
+# Standardized hybrid PQC KEX groups (ML-KEM based, per FIPS 203). Matched
+# case-insensitively against sslyze's reported group names.
+_STANDARD_HYBRID_GROUPS = {
     "x25519mlkem768",
-    "x25519kyber768",        # pre-standard name still seen in older deployments
     "secp256r1mlkem768",
     "secp384r1mlkem1024",
+}
+
+# Pure ML-KEM groups (no classical fallback). Treated as "pq".
+_PURE_PQ_GROUPS = {
+    "mlkem512",
+    "mlkem768",
+    "mlkem1024",
+}
+
+# Pre-standard hybrid name still seen in older deployments. Not counted as
+# ready — the client/server pair must move to the standardized ML-KEM name.
+_PRESTANDARD_HYBRID_GROUPS = {
+    "x25519kyber768",
+    "x25519kyber768draft00",
 }
 
 
@@ -35,6 +52,8 @@ def _error_result(target: str, started: float, message: str) -> ScanResult:
         scanned_at=_now_iso(),
         duration_ms=int((time.monotonic() - started) * 1000),
         error=message,
+        kex_status=AxisStatus.UNKNOWN,
+        auth_status=AxisStatus.UNKNOWN,
     )
 
 
@@ -68,7 +87,7 @@ def scan_tls(hostname: str, port: int = 443) -> ScanResult:
         ScanCommand.TLS_1_2_CIPHER_SUITES,
         ScanCommand.TLS_1_3_CIPHER_SUITES,
         ScanCommand.CERTIFICATE_INFO,
-        ScanCommand.ELLIPTIC_CURVES,
+        ScanCommand.SUPPORTED_GROUPS,
     }
 
     request = ServerScanRequest(server_location=location, scan_commands=scan_commands)
@@ -90,8 +109,10 @@ def scan_tls(hostname: str, port: int = 443) -> ScanResult:
     findings: list[Finding] = []
     findings.extend(_check_legacy_protocols(result, target))
     findings.extend(_check_cipher_weaknesses(result, target))
-    findings.extend(_check_certificate(result, target))
-    findings.extend(_check_pqc_groups(result, target))
+    cert_findings, auth_status = _check_certificate(result, target)
+    findings.extend(cert_findings)
+    pqc_findings, kex_status = _check_pqc_groups(result, target)
+    findings.extend(pqc_findings)
 
     return ScanResult(
         target=target,
@@ -100,6 +121,8 @@ def scan_tls(hostname: str, port: int = 443) -> ScanResult:
         scanned_at=_now_iso(),
         duration_ms=int((time.monotonic() - started) * 1000),
         error=None,
+        kex_status=kex_status,
+        auth_status=auth_status,
     )
 
 
@@ -133,13 +156,13 @@ def _check_legacy_protocols(scan, target: str) -> list[Finding]:
                 title=f"Legacy protocol {label} supported",
                 description=(
                     f"The endpoint accepts {label} cipher suites. These protocols are "
-                    "deprecated and lack modern key-exchange agility, which blocks any "
-                    "future PQC hybrid handshake."
+                    "deprecated independent of PQC."
                 ),
                 location=target,
                 evidence=f"{len(accepted)} {label} cipher suite(s) accepted",
                 remediation="Disable TLS 1.0/1.1 and require TLS 1.2 or 1.3.",
                 nist_ref="NIST SP 800-52 Rev. 2",
+                axis=Axis.HYGIENE,
             )
         )
     return findings
@@ -194,9 +217,10 @@ def _check_cipher_weaknesses(scan, target: str) -> list[Finding]:
                 evidence=", ".join(sorted(set(rsa_kex_found))[:5]),
                 remediation=(
                     "Disable TLS_RSA_* cipher suites; require (EC)DHE-based suites "
-                    "and plan migration to hybrid X25519MLKEM768."
+                    "and enable the standardized hybrid group X25519MLKEM768."
                 ),
                 nist_ref="NIST SP 800-52 Rev. 2 §3.3.1",
+                axis=Axis.CONFIDENTIALITY,
             )
         )
 
@@ -215,18 +239,22 @@ def _check_cipher_weaknesses(scan, target: str) -> list[Finding]:
                 evidence=", ".join(sorted(set(weak_cipher_found))[:5]),
                 remediation="Restrict ciphers to AES-GCM or ChaCha20-Poly1305 suites.",
                 nist_ref="NIST SP 800-131A Rev. 2",
+                axis=Axis.HYGIENE,
             )
         )
 
     return findings
 
 
-def _check_certificate(scan, target: str) -> list[Finding]:
+def _check_certificate(scan, target: str) -> tuple[list[Finding], AxisStatus]:
+    """Return (findings, auth_status). ``auth_status`` reflects the leaf key."""
     findings: list[Finding] = []
     cert_attempt = getattr(scan.scan_result, "certificate_info", None)
     cert_result = _attempted(cert_attempt)
     if cert_result is None:
-        return findings
+        return findings, AxisStatus.UNKNOWN
+
+    auth_status = AxisStatus.UNKNOWN
 
     for deployment in getattr(cert_result, "certificate_deployments", []) or []:
         chain = getattr(deployment, "received_certificate_chain", []) or []
@@ -236,69 +264,130 @@ def _check_certificate(scan, target: str) -> list[Finding]:
 
         public_key = leaf.public_key()
 
-        # TLS-004 / TLS-006: RSA size bucket
+        # Any classical public-key algorithm → authentication axis is classical.
+        auth_status = AxisStatus.CLASSICAL
+
         if isinstance(public_key, _rsa.RSAPublicKey):
             key_size = getattr(public_key, "key_size", 0)
-            if key_size and key_size < 3072:
+            findings.append(
+                Finding(
+                    id="TLS-006",
+                    category=FindingCategory.TLS_CERT,
+                    severity=Severity.MEDIUM,
+                    title=f"RSA certificate ({key_size}-bit) — quantum-vulnerable",
+                    description=(
+                        "The server certificate uses RSA. RSA signatures are "
+                        "quantum-vulnerable but only matter once a cryptanalytically "
+                        "relevant quantum computer exists (signatures are not "
+                        "harvest-now-decrypt-later). Plan migration to ML-DSA."
+                    ),
+                    location=target,
+                    evidence=f"RSA-{key_size}",
+                    remediation="Track CA roadmap for ML-DSA (FIPS 204) issuance.",
+                    nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
+                )
+            )
+            # TLS-004: separate classical-hygiene flag for RSA < 2048.
+            if key_size and key_size < 2048:
                 findings.append(
                     Finding(
                         id="TLS-004",
                         category=FindingCategory.TLS_CERT,
                         severity=Severity.CRITICAL,
-                        title=f"RSA certificate with {key_size}-bit key",
+                        title=f"RSA certificate below 2048 bits ({key_size}-bit)",
                         description=(
-                            "The server certificate uses an RSA public key below the "
-                            "3072-bit floor recommended for the transition era. RSA at "
-                            "this size is the highest-priority migration target."
+                            "RSA key is below the modern classical floor of 2048 "
+                            "bits. Independent of PQC, this is a hygiene issue."
                         ),
                         location=target,
                         evidence=f"RSA-{key_size}",
-                        remediation=(
-                            "Re-issue with RSA ≥ 3072 bits as an interim step; plan "
-                            "migration to ML-DSA (FIPS 204) once your CA supports it."
-                        ),
-                        nist_ref="FIPS 186-5 / FIPS 204 (ML-DSA)",
-                    )
-                )
-            elif key_size:
-                findings.append(
-                    Finding(
-                        id="TLS-006",
-                        category=FindingCategory.TLS_CERT,
-                        severity=Severity.MEDIUM,
-                        title=f"RSA certificate with {key_size}-bit key",
-                        description=(
-                            "RSA at this strength is acceptable today but is not "
-                            "quantum-safe. Plan rotation to a post-quantum signature."
-                        ),
-                        location=target,
-                        evidence=f"RSA-{key_size}",
-                        remediation="Track CA roadmap for ML-DSA (FIPS 204) issuance.",
-                        nist_ref="FIPS 204 (ML-DSA)",
+                        remediation="Re-issue with RSA ≥ 2048 bits immediately.",
+                        nist_ref="NIST SP 800-131A Rev. 2",
+                        axis=Axis.HYGIENE,
                     )
                 )
 
-        # TLS-005: ECC certificate
         elif isinstance(public_key, _ec.EllipticCurvePublicKey):
             curve = getattr(getattr(public_key, "curve", None), "name", "unknown")
             findings.append(
                 Finding(
                     id="TLS-005",
                     category=FindingCategory.TLS_CERT,
-                    severity=Severity.HIGH,
-                    title=f"ECC certificate ({curve})",
+                    severity=Severity.MEDIUM,
+                    title=f"ECC certificate ({curve}) — quantum-vulnerable",
                     description=(
-                        "Elliptic-curve certificates are quantum-vulnerable. Plan "
-                        "migration to ML-DSA once issuance is available."
+                        "Elliptic-curve certificates are quantum-vulnerable but "
+                        "signature breaks only matter once a CRQC exists. Plan "
+                        "migration to ML-DSA."
                     ),
                     location=target,
                     evidence=f"ECC {curve}",
                     remediation="Schedule migration from ECDSA to ML-DSA (FIPS 204).",
                     nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
 
-        # TLS-008: expiry < 30 days
+        elif isinstance(public_key, _ed25519.Ed25519PublicKey):
+            findings.append(
+                Finding(
+                    id="TLS-010",
+                    category=FindingCategory.TLS_CERT,
+                    severity=Severity.MEDIUM,
+                    title="Ed25519 certificate — quantum-vulnerable",
+                    description=(
+                        "Ed25519 is an elliptic-curve signature scheme and is "
+                        "quantum-vulnerable. Plan migration to ML-DSA."
+                    ),
+                    location=target,
+                    evidence="Ed25519",
+                    remediation="Plan migration to ML-DSA (FIPS 204).",
+                    nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
+                )
+            )
+
+        elif isinstance(public_key, _ed448.Ed448PublicKey):
+            findings.append(
+                Finding(
+                    id="TLS-011",
+                    category=FindingCategory.TLS_CERT,
+                    severity=Severity.MEDIUM,
+                    title="Ed448 certificate — quantum-vulnerable",
+                    description=(
+                        "Ed448 is an elliptic-curve signature scheme and is "
+                        "quantum-vulnerable. Plan migration to ML-DSA."
+                    ),
+                    location=target,
+                    evidence="Ed448",
+                    remediation="Plan migration to ML-DSA (FIPS 204).",
+                    nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
+                )
+            )
+
+        elif isinstance(public_key, _dsa.DSAPublicKey):
+            key_size = getattr(public_key, "key_size", 0)
+            findings.append(
+                Finding(
+                    id="TLS-012",
+                    category=FindingCategory.TLS_CERT,
+                    severity=Severity.MEDIUM,
+                    title=f"DSA certificate ({key_size}-bit) — quantum-vulnerable",
+                    description=(
+                        "DSA is quantum-vulnerable (and deprecated for TLS). "
+                        "Replace with ML-DSA (FIPS 204)."
+                    ),
+                    location=target,
+                    evidence=f"DSA-{key_size}",
+                    remediation="Replace with ML-DSA (FIPS 204).",
+                    nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
+                )
+            )
+
+        # TLS-008: expiry < 30 days (hygiene)
         not_after = getattr(leaf, "not_valid_after_utc", None) or getattr(
             leaf, "not_valid_after", None
         )
@@ -321,10 +410,11 @@ def _check_certificate(scan, target: str) -> list[Finding]:
                         evidence=f"not_after={not_after.isoformat()}",
                         remediation="Renew before expiry; consider stronger key params.",
                         nist_ref="CA/B Forum BR §6.3.2",
+                        axis=Axis.HYGIENE,
                     )
                 )
 
-        # TLS-009: MD5 or SHA-1 signature
+        # TLS-009: MD5 or SHA-1 signature (hygiene)
         sig_algo = ""
         oid_attr = getattr(leaf, "signature_hash_algorithm", None)
         if oid_attr is not None:
@@ -345,59 +435,141 @@ def _check_certificate(scan, target: str) -> list[Finding]:
                     evidence=f"signature_hash={sig_algo}",
                     remediation="Re-issue with SHA-256 or stronger; prefer SHA-384.",
                     nist_ref="NIST SP 800-131A Rev. 2",
+                    axis=Axis.HYGIENE,
                 )
             )
 
-    return findings
+    return findings, auth_status
 
 
-def _check_pqc_groups(scan, target: str) -> list[Finding]:
-    ec_attempt = getattr(scan.scan_result, "elliptic_curves", None)
-    ec_result = _attempted(ec_attempt)
-    if ec_result is None:
-        return []
+def _check_pqc_groups(scan, target: str) -> tuple[list[Finding], AxisStatus]:
+    """Return (findings, kex_status).
 
-    supported = getattr(ec_result, "supported_curves", []) or []
-    names = {(getattr(c, "name", "") or "").lower() for c in supported}
-    pqc_hits = sorted(names & _PQC_KEX_NAMES)
+    sslyze 6+ exposes supported groups via ``supported_groups`` (replacing the
+    older ``elliptic_curves``). The result carries three group lists:
+    ``supported_elliptic_curve_groups``, ``supported_finite_field_dh_groups``
+    and ``supported_post_quantum_groups``.
+    """
+    sg_attempt = getattr(scan.scan_result, "supported_groups", None)
+    sg_result = _attempted(sg_attempt)
+    if sg_result is None:
+        return [], AxisStatus.UNKNOWN
 
-    if pqc_hits:
-        return [
+    def _lower_names(seq) -> set[str]:
+        out: set[str] = set()
+        for g in seq or []:
+            name = getattr(g, "name", None) or getattr(g, "value", None) or str(g)
+            out.add(name.lower())
+        return out
+
+    ec_names = _lower_names(getattr(sg_result, "supported_elliptic_curve_groups", None))
+    pq_names = _lower_names(getattr(sg_result, "supported_post_quantum_groups", None))
+
+    standard_hybrid = pq_names & _STANDARD_HYBRID_GROUPS
+    pure_pq = pq_names & _PURE_PQ_GROUPS
+    prestandard = pq_names & _PRESTANDARD_HYBRID_GROUPS
+    # Some servers still surface the pre-standard kyber name in the EC-groups
+    # list rather than in the PQ list; cover that too.
+    prestandard |= ec_names & _PRESTANDARD_HYBRID_GROUPS
+
+    findings: list[Finding] = []
+
+    if standard_hybrid:
+        findings.append(
             Finding(
                 id="TLS-007",
                 category=FindingCategory.TLS_PQC,
                 severity=Severity.INFO,
                 title="Hybrid PQC key exchange offered",
                 description=(
-                    "Endpoint negotiates at least one hybrid post-quantum KEM group. "
-                    "Recorded handshakes are protected against a future quantum adversary."
+                    "Endpoint negotiates at least one standardized hybrid "
+                    "post-quantum KEM group. Recorded handshakes are protected "
+                    "against a future quantum adversary."
                 ),
                 location=target,
-                evidence=", ".join(pqc_hits),
-                remediation="Maintain the hybrid suite; monitor for ML-KEM-only support.",
+                evidence=", ".join(sorted(standard_hybrid)),
+                remediation=(
+                    "Keep hybrid key exchange enabled; prefer the highest ML-KEM "
+                    "parameter set your clients support."
+                ),
                 nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
                 pqc_ready=True,
             )
-        ]
+        )
+        return findings, AxisStatus.HYBRID
 
-    return [
+    if pure_pq:
+        findings.append(
+            Finding(
+                id="TLS-007",
+                category=FindingCategory.TLS_PQC,
+                severity=Severity.INFO,
+                title="Pure ML-KEM key exchange offered",
+                description=(
+                    "Endpoint offers a pure ML-KEM group (no classical fallback). "
+                    "Interop with non-PQ clients may be limited; a hybrid group is "
+                    "generally preferred during the transition period."
+                ),
+                location=target,
+                evidence=", ".join(sorted(pure_pq)),
+                remediation=(
+                    "Keep ML-KEM enabled; consider also offering a hybrid group "
+                    "(X25519MLKEM768) for broader client interop."
+                ),
+                nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
+                pqc_ready=True,
+            )
+        )
+        return findings, AxisStatus.PQ
+
+    if prestandard:
+        findings.append(
+            Finding(
+                id="TLS-013",
+                category=FindingCategory.TLS_PQC,
+                severity=Severity.MEDIUM,
+                title="Pre-standard hybrid group (x25519kyber768) only",
+                description=(
+                    "Endpoint advertises the pre-standard x25519kyber768 draft "
+                    "group but no standardized ML-KEM hybrid. Clients and servers "
+                    "that only speak the draft name will not negotiate with "
+                    "shipping ML-KEM implementations."
+                ),
+                location=target,
+                evidence=", ".join(sorted(prestandard)),
+                remediation=(
+                    "Move to the standardized ML-KEM hybrid group X25519MLKEM768."
+                ),
+                nist_ref="FIPS 203 (ML-KEM)",
+                axis=Axis.CONFIDENTIALITY,
+            )
+        )
+        # Pre-standard only = classical from the ML-KEM-ready perspective.
+        return findings, AxisStatus.CLASSICAL
+
+    findings.append(
         Finding(
             id="TLS-007",
             category=FindingCategory.TLS_PQC,
-            severity=Severity.INFO,
+            severity=Severity.HIGH,
             title="No hybrid PQC key exchange offered",
             description=(
-                "Endpoint does not yet advertise X25519MLKEM768 or another hybrid "
-                "post-quantum group. Recorded handshakes are vulnerable to "
-                "harvest-now-decrypt-later."
+                "Endpoint does not advertise X25519MLKEM768 or another "
+                "standardized hybrid post-quantum group. Recorded handshakes are "
+                "vulnerable to harvest-now-decrypt-later."
             ),
             location=target,
-            evidence="x25519mlkem768 not in supported_groups",
+            evidence="no standardized ML-KEM hybrid in supported_groups",
             remediation=(
-                "Upgrade the TLS terminator (e.g. Cloudflare, recent OpenSSL/BoringSSL, "
-                "nginx with quictls) and enable X25519MLKEM768."
+                "Upgrade the TLS terminator (recent Cloudflare, OpenSSL ≥ 3.5, "
+                "BoringSSL, nginx with a recent OpenSSL) and enable "
+                "X25519MLKEM768."
             ),
             nist_ref="FIPS 203 (ML-KEM)",
+            axis=Axis.CONFIDENTIALITY,
             pqc_ready=False,
         )
-    ]
+    )
+    return findings, AxisStatus.CLASSICAL

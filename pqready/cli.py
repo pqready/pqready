@@ -8,10 +8,18 @@ from pathlib import Path
 import click
 
 from .core.certs import scan_cert_file
-from .core.models import ScanResult, Severity
+from .core.models import AxisStatus, ScanResult, Severity
 from .core.source import scan_source
 from .core.tls import scan_tls
 from .reporters.html import render_html
+
+_AXIS_LABEL = {
+    AxisStatus.PQ: ("green", "PQ"),
+    AxisStatus.HYBRID: ("green", "hybrid"),
+    AxisStatus.CLASSICAL: ("red", "classical"),
+    AxisStatus.UNKNOWN: ("yellow", "unknown"),
+    AxisStatus.NOT_APPLICABLE: ("blue", "n/a"),
+}
 
 _SEV_STYLES = {
     Severity.CRITICAL: {"fg": "red", "bold": True, "symbol": "✗"},
@@ -117,11 +125,23 @@ def _print_summary(result: ScanResult, header: str) -> None:
             )
             click.echo(f"{label} {f.title}")
 
-    score = result.risk_score
+    by_axis = result.risk_by_axis
+    kex_color, kex_label = _AXIS_LABEL[result.kex_status]
+    auth_color, auth_label = _AXIS_LABEL[result.auth_status]
+    click.echo(
+        "KEX: "
+        + click.style(kex_label, fg=kex_color, bold=True)
+        + "  ·  Auth: "
+        + click.style(auth_label, fg=auth_color, bold=True)
+        + "  ·  Risk by axis — "
+        + f"conf:{by_axis['confidentiality']} "
+        + f"auth:{by_axis['authentication']} "
+        + f"hygiene:{by_axis['hygiene']}"
+    )
     pqc = "YES" if result.pqc_ready else "NO"
     pqc_color = "green" if result.pqc_ready else "red"
     click.echo(
-        f"Risk score: {score}/100  ·  PQC-ready: "
+        f"Risk score: {result.risk_score}/100  ·  PQC-ready: "
         + click.style(pqc, fg=pqc_color, bold=True)
     )
     click.echo(bar)
@@ -132,15 +152,19 @@ def _print_aggregate(results: list[ScanResult]) -> None:
     if len(results) <= 1:
         return
     total_findings = sum(len(r.findings) for r in results)
-    total_score = min(sum(r.risk_score for r in results), 100)
+    # Per-axis aggregate: take the max across files, not the sum.
+    conf = max((r.risk_by_axis["confidentiality"] for r in results), default=0)
+    auth = max((r.risk_by_axis["authentication"] for r in results), default=0)
+    hyg = max((r.risk_by_axis["hygiene"] for r in results), default=0)
     pqc_ready = all(r.pqc_ready for r in results)
     pqc_color = "green" if pqc_ready else "red"
     click.echo(click.style("Aggregate", bold=True))
     click.echo("─" * 40)
-    click.echo(f"Files scanned : {len(results)}")
-    click.echo(f"Total findings: {total_findings}")
-    click.echo(f"Risk score    : {total_score}/100")
-    click.echo("PQC-ready     : " + click.style("YES" if pqc_ready else "NO", fg=pqc_color, bold=True))
+    click.echo(f"Files scanned   : {len(results)}")
+    click.echo(f"Total findings  : {total_findings}")
+    click.echo(f"Risk (conf/auth): {conf}/{auth}")
+    click.echo(f"Risk (hygiene)  : {hyg}")
+    click.echo("PQC-ready       : " + click.style("YES" if pqc_ready else "NO", fg=pqc_color, bold=True))
     click.echo("─" * 40)
     click.echo("")
 

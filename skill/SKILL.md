@@ -2,17 +2,23 @@
 
 ## What this tool does
 
-`pqready` audits a system for post-quantum cryptography (PQC) readiness across
-three dimensions:
+`pqready` assesses a system for post-quantum cryptography (PQC) readiness
+across three dimensions:
 
 1. **TLS endpoints** — Detects legacy protocol versions, RSA key exchange,
-   weak ciphers, quantum-vulnerable certificates, and whether the server
-   advertises a hybrid PQC key-exchange group (X25519MLKEM768).
+   weak ciphers, quantum-vulnerable certificates (RSA / ECC / Ed25519 /
+   Ed448 / DSA), and whether the server advertises a standardized hybrid
+   PQC key-exchange group (X25519MLKEM768 and friends).
 2. **Source code** — Flags imports and call sites that use RSA, elliptic-curve
    crypto, or broken hashes (MD5/SHA-1). Uses Python AST for Python files and
-   regex for config formats (`.yml`, `.toml`, `.env`, `.conf`).
+   regex for config formats (`.yml`, `.toml`, `.env`, `.conf`). Python only
+   today.
 3. **Certificate files** — Parses `.pem`, `.crt`, `.cer`, `.key` files and
-   reports key algorithm, key size, expiry, and signature algorithm.
+   reports key algorithm (including Ed25519, Ed448, DSA, X25519, X448, DH),
+   key size, expiry, and signature algorithm.
+
+`pqready` assesses *configuration* and *usage*. It does not validate the
+underlying cryptographic implementations.
 
 It produces structured `ScanResult` objects, a color-coded terminal summary,
 and an optional self-contained HTML report.
@@ -48,6 +54,22 @@ After install you have two console scripts:
 - `pqready-mcp` — the MCP server (stdio transport)
 
 Requires Python 3.11+.
+
+## Two axes, not one
+
+`pqready` splits readiness into two independent axes because their risk
+profiles differ:
+
+- **Confidentiality (key exchange)** — exposed to harvest-now-decrypt-later.
+  Recorded handshakes can be decrypted later once a CRQC exists. Urgent axis.
+- **Authentication (signatures)** — only matters once a CRQC exists.
+  Breaking a signature cannot retroactively affect past handshakes.
+
+Classical hygiene (legacy protocols, broken ciphers, short hashes) is tracked
+as a third axis but does not block PQC readiness.
+
+A result is `pqc_ready` only when both the KEX axis and the auth axis are
+`pq` or `hybrid` (treating `not_applicable` as neutral).
 
 ## CLI usage
 
@@ -86,6 +108,14 @@ pqready-mcp
 Or wire it into Claude Code / Cursor / Cline as an MCP server. Each tool
 returns a JSON-serialised `ScanResult`.
 
+### Remote mode
+
+If you expose `pqready-mcp` behind an HTTP proxy, set `PQREADY_MCP_REMOTE=1`.
+Remote mode registers only `scan_tls_endpoint`, resolves the hostname before
+scanning and refuses loopback / private / link-local / CGNAT / metadata
+addresses, and allows only ports 443 and 8443 by default
+(`PQREADY_MCP_ALLOWED_PORTS=443,9443` to override).
+
 ### `scan_tls_endpoint`
 
 ```json
@@ -100,19 +130,25 @@ returns a JSON-serialised `ScanResult`.
     {
       "id": "TLS-005",
       "category": "tls_cert",
-      "severity": "high",
-      "title": "ECC certificate (secp256r1)",
+      "severity": "medium",
+      "title": "ECC certificate (secp256r1) — quantum-vulnerable",
       "description": "...",
       "location": "api.example.com:443",
       "evidence": "ECC secp256r1",
       "remediation": "Schedule migration from ECDSA to ML-DSA (FIPS 204).",
       "nist_ref": "FIPS 204 (ML-DSA)",
+      "axis": "authentication",
       "pqc_ready": false
     }
   ],
-  "scanned_at": "2026-05-18T20:00:00+00:00",
+  "scanned_at": "2026-12-06T20:00:00+00:00",
   "duration_ms": 2150,
-  "error": null
+  "error": null,
+  "kex_status": "classical",
+  "auth_status": "classical",
+  "risk_by_axis": {"confidentiality": 60, "authentication": 20, "hygiene": 0},
+  "risk_score": 60,
+  "pqc_ready": false
 }
 ```
 
@@ -131,7 +167,9 @@ returns a JSON-serialised `ScanResult`.
       "findings": [ /* Finding objects */ ],
       "scanned_at": "...",
       "duration_ms": 4,
-      "error": null
+      "error": null,
+      "kex_status": "unknown",
+      "auth_status": "unknown"
     }
   ]
 }
@@ -182,65 +220,93 @@ class FindingCategory(str, Enum):
     SOURCE_USAGE  = "source_usage"
     CERT_FILE     = "cert_file"
 
+class Axis(str, Enum):
+    CONFIDENTIALITY = "confidentiality"   # KEX / KEM; HNDL
+    AUTHENTICATION  = "authentication"    # signatures; only CRQC-era
+    HYGIENE         = "hygiene"           # classical best practice
+
+class AxisStatus(str, Enum):
+    PQ             = "pq"
+    HYBRID         = "hybrid"
+    CLASSICAL      = "classical"
+    UNKNOWN        = "unknown"
+    NOT_APPLICABLE = "not_applicable"
+
 class Finding:
-    id: str               # e.g. "TLS-002"
+    id: str
     category: FindingCategory
     severity: Severity
     title: str
     description: str
-    location: str         # endpoint URL, file path, or "file:line"
-    evidence: str         # raw value that triggered the finding
+    location: str
+    evidence: str
     remediation: str
-    nist_ref: str         # e.g. "FIPS 203 (ML-KEM)"
-    pqc_ready: bool       # only True for TLS-007 positive
+    nist_ref: str
+    axis: Axis
+    pqc_ready: bool
 
 class ScanResult:
     target: str
-    scan_type: str        # "tls" | "source" | "cert"
+    scan_type: str
     findings: list[Finding]
-    scanned_at: str       # ISO 8601, UTC
+    scanned_at: str
     duration_ms: int
     error: str | None
+    kex_status: AxisStatus
+    auth_status: AxisStatus
     # computed properties
-    risk_score: int       # 0-100 (CRITICAL=40, HIGH=20, MEDIUM=10, LOW=5)
-    pqc_ready: bool       # False if any CRITICAL/HIGH present
+    risk_by_axis: dict[str, int]   # one score per axis, NOT summed across files
+    risk_score: int                # max across axes (backward compat)
+    pqc_ready: bool                # kex and auth both pq/hybrid (NA neutral)
 ```
 
 ## Interpreting findings
 
-`risk_score` is a coarse summary, **not** a substitute for reading the
-findings. Two endpoints can hit 100 for very different reasons. Always
-report the top CRITICAL/HIGH titles, not just the number.
+`risk_by_axis` reports one 0–100 score per axis. Scores are the max across
+files, never summed — a heavily-flagged hygiene axis cannot drown out one
+critical KEX finding. Always report the top CRITICAL/HIGH titles, not just
+the numbers.
 
-`pqc_ready` is intentionally conservative: it returns `False` whenever any
-CRITICAL or HIGH finding exists. It is **not** a certification — even a fully
-green run only means we did not find any of the patterns we know to look for.
+`pqc_ready` is intentionally conservative: both KEX and auth axes must be
+`pq` or `hybrid`, treating `not_applicable` as neutral. A source scan that
+produces no findings leaves both axes at `unknown` and is therefore **not**
+ready — nothing detected is not the same as nothing there.
 
 ## Remediation guidance by finding ID
 
 | ID       | Action                                                                 |
 | -------- | ---------------------------------------------------------------------- |
 | TLS-001  | Disable TLS 1.0/1.1; require TLS 1.2 minimum (1.3 preferred).          |
-| TLS-002  | Remove `TLS_RSA_*` cipher suites; require (EC)DHE.                     |
+| TLS-002  | Remove `TLS_RSA_*` cipher suites; require (EC)DHE and enable X25519MLKEM768. |
 | TLS-003  | Restrict to AES-GCM and ChaCha20-Poly1305.                             |
-| TLS-004  | Re-issue with RSA ≥ 3072 bits; plan ML-DSA migration.                  |
+| TLS-004  | Re-issue with RSA ≥ 2048 bits immediately (classical-hygiene floor).   |
 | TLS-005  | Plan ECDSA → ML-DSA migration once CA supports it.                     |
-| TLS-006  | Acceptable today; track CA roadmap for ML-DSA issuance.                |
-| TLS-007  | (Info) Hybrid PQC KEX present — keep monitoring.                       |
+| TLS-006  | Plan rotation to ML-DSA; RSA size does not affect the quantum axis.    |
+| TLS-007  | Enable X25519MLKEM768 on the TLS terminator.                           |
 | TLS-008  | Renew before expiry; upgrade key params while you're at it.            |
 | TLS-009  | Re-issue immediately with SHA-256 or stronger.                         |
+| TLS-010  | Plan Ed25519 → ML-DSA migration.                                       |
+| TLS-011  | Plan Ed448 → ML-DSA migration.                                         |
+| TLS-012  | Replace DSA with ML-DSA (and stop using DSA in TLS).                   |
+| TLS-013  | Move from pre-standard x25519kyber768 to the standardized ML-KEM hybrid. |
 | SRC-001  | Migrate off PyCrypto; use `cryptography` and plan PQC path.            |
 | SRC-002  | Audit RSA call sites; scope migration to FIPS 203 / 204.               |
-| SRC-003  | Raise RSA size to ≥ 3072; plan PQC migration.                          |
+| SRC-003  | Raise RSA size to ≥ 2048; plan PQC migration.                          |
 | SRC-004  | Plan ECDSA/ECDH → ML-DSA/ML-KEM migration.                             |
 | SRC-005  | Replace MD5/SHA-1 with SHA-256 or SHA-3.                               |
 | SRC-006  | Document RSA/AES-128-CBC usage in your PQC plan.                       |
 | SRC-007  | Add referenced key material to your inventory for rotation.            |
-| CERT-004 | Re-issue with RSA ≥ 3072.                                              |
+| CERT-004 | Re-issue with RSA ≥ 2048 immediately.                                  |
 | CERT-005 | Plan migration to ML-DSA.                                              |
 | CERT-006 | Track CA roadmap for ML-DSA issuance.                                  |
 | CERT-008 | Renew before expiry.                                                   |
 | CERT-009 | Re-issue immediately.                                                  |
+| CERT-010 | Plan Ed25519 → ML-DSA migration.                                       |
+| CERT-011 | Plan Ed448 → ML-DSA migration.                                         |
+| CERT-012 | Replace DSA with ML-DSA.                                               |
+| CERT-013 | Plan X25519 → ML-KEM / hybrid KEX migration.                           |
+| CERT-014 | Plan X448 → ML-KEM / hybrid KEX migration.                             |
+| CERT-015 | Plan DH → ML-KEM / hybrid KEX migration.                               |
 
 ## Integration with CI/CD
 
@@ -257,10 +323,12 @@ plays cleanly with GitHub Actions, GitLab CI, and CircleCI.
 
 ## Limitations
 
+- `pqready` assesses *configuration* and *usage*. It does not validate the
+  underlying cryptographic implementations.
 - TLS scans depend on `sslyze`'s view of the handshake; some load balancers
   hide cipher details from external scans.
-- The source scanner is pattern-based and will miss findings that hide behind
-  dynamic dispatch (e.g. `getattr(crypto_mod, fn_name)`).
+- The source scanner is pattern-based and Python-only today, and will miss
+  findings that hide behind dynamic dispatch (e.g. `getattr(crypto_mod, fn_name)`).
 - PQC group detection looks for OpenSSL-style names; servers exposing only
   IANA codepoints in custom log formats may report differently.
 - `pqready` does not test certificate revocation or CT-log inclusion.

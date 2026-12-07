@@ -6,7 +6,15 @@ from datetime import UTC, datetime
 
 from jinja2 import Environment, select_autoescape
 
-from ..core.models import ScanResult, Severity
+from ..core.models import AxisStatus, ScanResult, Severity
+
+_AXIS_LABELS = {
+    AxisStatus.PQ: ("PQ", "#16a34a"),
+    AxisStatus.HYBRID: ("Hybrid", "#16a34a"),
+    AxisStatus.CLASSICAL: ("Classical", "#dc2626"),
+    AxisStatus.UNKNOWN: ("Unknown", "#ca8a04"),
+    AxisStatus.NOT_APPLICABLE: ("N/A", "#64748b"),
+}
 
 _SEVERITY_COLORS = {
     Severity.CRITICAL: "#dc2626",
@@ -143,34 +151,47 @@ _TEMPLATE = """<!DOCTYPE html>
   <h2>Executive summary</h2>
   <div class="score-row">
     <div class="score-card">
-      <div class="label">Overall risk score</div>
-      <div class="value">{{ overall_score }} / 100</div>
-      <div class="gauge"><div class="fill"></div></div>
+      <div class="label">Confidentiality (KEX)</div>
+      <div class="value">
+        <span class="badge" style="background: {{ kex.color }}">{{ kex.label }}</span>
+      </div>
+      <div class="subtitle" style="color:#64748b;margin-top:8px;">
+        Harvest-now-decrypt-later axis · risk {{ risk_by_axis.confidentiality }}/100
+      </div>
     </div>
     <div class="score-card">
-      <div class="label">PQC ready</div>
+      <div class="label">Authentication (signatures)</div>
+      <div class="value">
+        <span class="badge" style="background: {{ auth.color }}">{{ auth.label }}</span>
+      </div>
+      <div class="subtitle" style="color:#64748b;margin-top:8px;">
+        Breaks only once a CRQC exists · risk {{ risk_by_axis.authentication }}/100
+      </div>
+    </div>
+    <div class="score-card">
+      <div class="label">Classical hygiene</div>
       <div class="value">
         {% if overall_pqc_ready %}
-          <span class="badge badge-pqc-yes">Yes</span>
+          <span class="badge badge-pqc-yes">PQC-ready</span>
         {% else %}
-          <span class="badge badge-pqc-no">No</span>
+          <span class="badge badge-pqc-no">Not ready</span>
         {% endif %}
       </div>
       <div class="subtitle" style="color:#64748b;margin-top:8px;">
-        {{ targets_scanned }} target(s) scanned · {{ total_findings }} finding(s)
+        {{ targets_scanned }} target(s) · {{ total_findings }} finding(s) · hygiene risk {{ risk_by_axis.hygiene }}/100
       </div>
     </div>
-    <div class="score-card">
-      <div class="label">Findings by severity</div>
-      <div class="counts">
-        {% for sev in severity_order %}
-          {% if counts[sev.value] %}
-            <span class="count" style="background: {{ colors[sev.value] }}">
-              {{ sev.value | upper }}: {{ counts[sev.value] }}
-            </span>
-          {% endif %}
-        {% endfor %}
-      </div>
+  </div>
+  <div class="score-card" style="margin-top:12px;">
+    <div class="label">Findings by severity</div>
+    <div class="counts">
+      {% for sev in severity_order %}
+        {% if counts[sev.value] %}
+          <span class="count" style="background: {{ colors[sev.value] }}">
+            {{ sev.value | upper }}: {{ counts[sev.value] }}
+          </span>
+        {% endif %}
+      {% endfor %}
     </div>
   </div>
 
@@ -273,8 +294,37 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
                     }
                 )
 
-    overall_score = min(sum(r.risk_score for r in results), 100) if results else 0
     overall_pqc_ready = all(r.pqc_ready for r in results) if results else True
+
+    # Aggregate per-axis risk — max across files, never summed.
+    risk_by_axis = {
+        "confidentiality": max(
+            (r.risk_by_axis["confidentiality"] for r in results), default=0
+        ),
+        "authentication": max(
+            (r.risk_by_axis["authentication"] for r in results), default=0
+        ),
+        "hygiene": max((r.risk_by_axis["hygiene"] for r in results), default=0),
+    }
+    overall_score = max(risk_by_axis.values())
+
+    # Collapse per-target axis status into one headline status per axis.
+    def _worst(statuses):
+        # Order of concern — "classical" worst, then "unknown", then
+        # "hybrid"/"pq" (good), then "not_applicable".
+        order = {
+            AxisStatus.CLASSICAL: 0,
+            AxisStatus.UNKNOWN: 1,
+            AxisStatus.HYBRID: 2,
+            AxisStatus.PQ: 3,
+            AxisStatus.NOT_APPLICABLE: 4,
+        }
+        return min(statuses, key=lambda s: order[s]) if statuses else AxisStatus.UNKNOWN
+
+    kex_status = _worst([r.kex_status for r in results]) if results else AxisStatus.UNKNOWN
+    auth_status = _worst([r.auth_status for r in results]) if results else AxisStatus.UNKNOWN
+    kex_label, kex_color = _AXIS_LABELS[kex_status]
+    auth_label, auth_color = _AXIS_LABELS[auth_status]
 
     if results:
         names = [r.target for r in results]
@@ -287,6 +337,9 @@ def render_html(results: list[ScanResult], output_path: str) -> None:
         generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
         overall_score=overall_score,
         overall_pqc_ready=overall_pqc_ready,
+        risk_by_axis=risk_by_axis,
+        kex={"label": kex_label, "color": kex_color},
+        auth={"label": auth_label, "color": auth_color},
         counts=counts,
         colors={k.value: v for k, v in _SEVERITY_COLORS.items()},
         severity_order=_SEVERITY_ORDER,

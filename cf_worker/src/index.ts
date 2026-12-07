@@ -20,7 +20,7 @@ export interface Env {
   PQREADY_API_TOKEN: string;
 }
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.3";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

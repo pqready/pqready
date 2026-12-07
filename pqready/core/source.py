@@ -9,7 +9,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .models import Finding, FindingCategory, ScanResult, Severity
+from .models import Axis, Finding, FindingCategory, ScanResult, Severity
 
 _MAX_FILE_BYTES = 1 * 1024 * 1024  # 1 MB
 
@@ -182,6 +182,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                         "Audit RSA call sites; plan migration to FIPS 203 / 204."
                     ),
                     nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
 
@@ -203,6 +204,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                     evidence=f"from {module} import ec",
                     remediation="Identify EC call sites and plan PQC migration.",
                     nist_ref="FIPS 203 / FIPS 204",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
         self.generic_visit(node)
@@ -211,10 +213,10 @@ class _CryptoVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = _call_name(node)
 
-        # SRC-003: RSA.generate(bits < 3072)
+        # SRC-003: RSA.generate(bits < 2048) — classical-hygiene floor.
         if name.endswith("RSA.generate") or name == "RSA.generate":
             bits = _first_int_arg(node)
-            if bits is not None and bits < 3072:
+            if bits is not None and bits < 2048:
                 self.findings.append(
                     Finding(
                         id="SRC-003",
@@ -222,16 +224,17 @@ class _CryptoVisitor(ast.NodeVisitor):
                         severity=Severity.CRITICAL,
                         title=f"RSA.generate() called with {bits}-bit key",
                         description=(
-                            "RSA key generation below 3072 bits is unsafe today and "
-                            "completely defeated by a future quantum adversary."
+                            "RSA key generation below 2048 bits is unsafe today, "
+                            "independent of PQC."
                         ),
                         location=f"{self.path}:{node.lineno}",
                         evidence=f"RSA.generate({bits})",
                         remediation=(
-                            "Raise to ≥ 3072 bits as an interim step; plan migration "
-                            "to ML-KEM (KEX) and ML-DSA (signatures)."
+                            "Raise to ≥ 2048 bits; plan migration to ML-DSA "
+                            "(signatures) / ML-KEM (KEX)."
                         ),
-                        nist_ref="FIPS 186-5 / FIPS 204",
+                        nist_ref="NIST SP 800-131A Rev. 2 / FIPS 204",
+                        axis=Axis.HYGIENE,
                     )
                 )
 
@@ -254,6 +257,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                     evidence=f"{name}(...)",
                     remediation="Plan migration to ML-DSA / ML-KEM.",
                     nist_ref="FIPS 203 / FIPS 204",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
 
@@ -274,6 +278,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                     evidence=name,
                     remediation="Use SHA-256 or SHA-3 family hashes.",
                     nist_ref="NIST SP 800-131A Rev. 2",
+                    axis=Axis.HYGIENE,
                 )
             )
 
@@ -296,6 +301,7 @@ class _CryptoVisitor(ast.NodeVisitor):
                 "Migrate to `cryptography` and plan a path to FIPS 203 / 204."
             ),
             nist_ref="FIPS 203 / FIPS 204",
+            axis=Axis.AUTHENTICATION,
         )
 
 
@@ -336,6 +342,7 @@ def _scan_python_regex_fallback(path: Path, text: str) -> list[Finding]:
                     evidence=line.strip(),
                     remediation="Migrate to `cryptography` and plan PQC migration.",
                     nist_ref="FIPS 203 / FIPS 204",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
     return findings
@@ -366,6 +373,7 @@ def _scan_config(path: Path, text: str) -> list[Finding]:
                         "your PQC migration plan."
                     ),
                     nist_ref="NIST SP 800-131A Rev. 2",
+                    axis=Axis.HYGIENE,
                 )
             )
     return findings
@@ -390,6 +398,7 @@ def _scan_open_pem(path: Path, text: str) -> list[Finding]:
                     evidence=line.strip()[:160],
                     remediation="Add this file to your key-material inventory.",
                     nist_ref="FIPS 204 (ML-DSA)",
+                    axis=Axis.AUTHENTICATION,
                 )
             )
     return findings
